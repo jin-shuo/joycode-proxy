@@ -18,6 +18,24 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { randomUUID } from 'node:crypto';
+import { readFileSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// ---- auto-load .env (no dependency; real env vars win) ---------------------
+// Lets `node server.mjs` work standalone; the DSH supervisor keeps its own
+// loader, and anything already exported into the environment is not touched.
+{
+  const envFile = join(dirname(fileURLToPath(import.meta.url)), '.env');
+  if (existsSync(envFile)) {
+    for (const line of readFileSync(envFile, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (m && process.env[m[1]] === undefined && m[2] !== '') {
+        process.env[m[1]] = m[2].trim();
+      }
+    }
+  }
+}
 
 const PORT = Number(process.env.JOYCODE_PROXY_PORT || 8318);
 const HOST = process.env.JOYCODE_PROXY_HOST || '127.0.0.1';
@@ -147,6 +165,42 @@ function gatewayHeaders() {
   };
 }
 
+/**
+ * Lightweight upstream self-check used by /health.
+ *  - Probes `joycode_modelList` (on the account allow-list) to confirm the
+ *    credentials + HMAC signing are valid. A 200+code:0 here means the proxy's
+ *    auth is fine and any chat failure is an upstream permission issue.
+ *  - Probes `chat_completions` (gated) to report whether real inference is
+ *    currently available for this account.
+ */
+async function probeUpstreamHealth() {
+  const url = gatewayUrl('joycode_modelList');
+  const headers = gatewayHeaders();
+  const modelResp = await fetch(url, { method: 'POST', headers, body: '{}' });
+  const modelText = await modelResp.text();
+  let modelJson = null;
+  try { modelJson = JSON.parse(modelText); } catch { /* ignore */ }
+  const credential_ok = modelResp.ok && modelJson && modelJson.code === 0;
+
+  const chatUrl = gatewayUrl('chat_completions');
+  let chat_access = false;
+  try {
+    const chatResp = await fetch(chatUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: DEFAULT_MODEL, messages: [{ role: 'user', content: 'ping' }], stream: false, max_tokens: 16 }),
+    });
+    const chatText = await chatResp.text();
+    let chatJson = null;
+    try { chatJson = JSON.parse(chatText); } catch { /* ignore */ }
+    chat_access = Boolean(chatJson && chatJson.choices && chatJson.choices.length > 0);
+  } catch {
+    chat_access = false;
+  }
+
+  return { credential_ok, chat_access };
+}
+
 function resolveModel(requested) {
   if (!requested) return DEFAULT_MODEL;
   if (MODEL_IDS.has(requested)) return requested;
@@ -192,6 +246,11 @@ async function runJoyCode({ prompt, system, model, signal, onDelta }) {
     const json = await resp.json().catch(async () => {
       throw new Error(`joycode upstream returned non-JSON: ${(await resp.text()).slice(0, 200)}`);
     });
+    // JoyCode gateway returns HTTP 200 even on auth/gray errors, embedding the
+    // failure in `json.error`. Surface it instead of silently returning empty content.
+    if (json.error) {
+      throw new Error(`joycode upstream error ${json.error.code || ''}: ${json.error.message || 'unknown upstream error'}`.trim());
+    }
     const choice = json.choices?.[0];
     const message = choice?.message ?? {};
     return {
@@ -227,6 +286,10 @@ async function runJoyCode({ prompt, system, model, signal, onDelta }) {
         if (data === '[DONE]') continue;
         let chunk;
         try { chunk = JSON.parse(data); } catch { continue; }
+        // JoyCode may emit an error as a single SSE JSON object even when status is 200.
+        if (chunk.error) {
+          throw new Error(`joycode upstream error ${chunk.error.code || ''}: ${chunk.error.message || 'unknown upstream error'}`.trim());
+        }
         if (chunk.usage) usage = chunk.usage;
         if (chunk.model) modelUsed = chunk.model;
         const delta = chunk.choices?.[0]?.delta ?? {};
@@ -444,14 +507,39 @@ const server = http.createServer(async (req, res) => {
     const missing = [];
     if (!PT_KEY) missing.push('JOYCODE_PT_KEY');
     if (!COLOR_BASE_URL && !MASTER_BASE_URL) missing.push('JOYCODE_COLOR_BASE_URL/MASTER_BASE_URL');
-    return sendJson(res, 200, {
+
+    // Probe the upstream to distinguish "proxy broken" from "account lacks
+    // permission". joycode_modelList is on the account's allow-list (returns
+    // code:0) even when chat_completions is gated, so a successful modelList
+    // proves the credentials + signing are valid while chat is still gated.
+    const health = {
       status: 'ok',
       service: 'joycode-proxy',
       models: MODELS.length,
       default_model: DEFAULT_MODEL,
       configured: missing.length === 0,
       ...(missing.length ? { missing_env: missing } : {}),
-    });
+    };
+
+    if (missing.length === 0) {
+      probeUpstreamHealth()
+        .then((probe) => {
+          health.credential_ok = probe.credential_ok;
+          health.chat_access = probe.chat_access;
+          if (!probe.chat_access) {
+            health.note = 'upstream account lacks chat_completions gray access (AI_GRAY_ACCESS_DENIED) — not a proxy fault; real inference stays disabled until the account is granted access';
+          }
+          sendJson(res, 200, health);
+        })
+        .catch((e) => {
+          health.credential_ok = false;
+          health.upstream_error = String(e?.message ?? e);
+          sendJson(res, 200, health);
+        });
+      return; // response sent inside the promise
+    }
+
+    return sendJson(res, 200, health);
   }
 
   if (API_KEY) {
